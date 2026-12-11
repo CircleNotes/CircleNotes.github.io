@@ -8,12 +8,12 @@ tags:
   - PlayableGraph
   - Animator
   - 动画系统
-excerpt: 从两张运行时动画图入手，说明如何在角色状态机之外混入特殊片段，以及如何在运行中替换状态机。
+excerpt: 用运行时截图说明角色动画图如何混入特殊片段、替换状态机，以及多个 Animator 在一张图内并行求值的条件和限制。
 ---
 
 ## 安装 PlayableGraph Visualizer
 
-Unity 的 PlayableGraph Visualizer 可以在运行时查看节点、连接和混合权重。两张截图都来自这个工具。
+Unity 的 PlayableGraph Visualizer 可以在运行时查看节点、连接和混合权重。文中的截图都来自这个工具。
 
 1. 从官方 GitHub 仓库下载源码并解压。[Unity PlayableGraph Visualizer](https://github.com/Unity-Technologies/graph-visualizer)
 2. 在 Unity 中打开 **Window → Package Manager**，从左上角的 **＋** 菜单选择 **Install package from disk**，选中解压目录下的 `package.json`。安装的包名是 `com.unity.playablegraph-visualizer`。
@@ -40,3 +40,33 @@ Unity 的 PlayableGraph Visualizer 可以在运行时查看节点、连接和混
 外层混合器也提供了一个固定的状态机接入位置。需要换一份控制器时，用新的 `RuntimeAnimatorController` 创建 `AnimatorControllerPlayable`，把它换到 **输入 0**。连接成功后销毁旧节点，原来的 Mixer 和角色输出继续使用。同一套装配逻辑也可以接入 `AnimatorOverrideController`，复用基础状态机并替换它引用的动画片段。
 
 常规图和特殊片段播放时的两种结构，也决定了后续的合批范围。未播放特殊片段且 `BatchId` 相同的角色可以放进同一张共享图，各自保有控制器实例和动画输出。下一部分会从这一点展开，说明如何用一次 `Evaluate` 推进一个批次。
+
+## 2. 同一张 PlayableGraph 如何并行驱动多个角色
+
+### 2.1 同一批里的角色可以有不同的参数
+
+假设两个角色使用相同的跑步控制器，A 的 `Speed` 是 2，B 的 `Speed` 是 5。它们的动画分支结构一致，可以按同一种方式装配进一张 `PlayableGraph`。每个角色各有一个 `AnimatorControllerPlayable` 实例和一个绑定到自身 `Animator` 的输出。控制器资源可以共享，运行时的参数、状态和播放进度由各自的实例维护。
+
+![批次 -9000 的运行时 PlayableGraph，图中可见三路独立的动画控制器与输出](/img/unity-playablegraph-batched-evaluation/shared-batch-graph.png)
+
+*图 3　左上角选中的 `AnimatorJobParallel + -9000` 是一张批次图。画面可见三路角色分支，每路都有独立的控制器和动画输出。*
+
+Visualizer 显示左上角当前选中的图。同一画面里的这三路输出都属于这一张 `PlayableGraph`。[Unity PlayableGraph Visualizer 文档](https://docs.unity.com/en-us/engine/6000.6/manual/animation-section/animation-mecanim/playables/examples/visualizer)
+
+### 2.2 合批为什么能并行
+
+手动推进时，先写入各角色的参数，再对共享图调用一次 `Evaluate(deltaTime)`。这次求值包含多个 Animator，Unity 可以把不同角色的状态机求值、动画采样和混合调度到工作线程。每路输出把算出的姿势送到对应的角色。[Unity Profiler 动画标记说明](https://docs.unity.com/en-us/engine/6000.6/manual/analysis/profiler/markers#animation-markers)
+
+Unity 在 `Animator` 文档的性能说明中明确给出了这种做法。
+
+> To manually control the execution and benefit from parallel evaluation, bundle together multiple Animators in a PlayableGraph and manually update the PlayableGraph.
+
+[Unity 6.3 Animator 文档](https://docs.unity.com/en-us/engine/6000.3/script-reference/unityengine/animator#other-performance-considerations)
+
+**拓扑一致便于统一装配。多个 Animator 在同一张图里接受一次手动求值，才是批内并行的依据。** 这样可以把逐角色的 `Evaluate` 调用收敛到每批一次，保留对时间步长的手动控制，同时让引擎有机会把动画工作分摊到多个 CPU 核心。
+
+### 2.3 并行的限制
+
+- **主线程仍要准备数据。** 分组、输出绑定和参数写入发生在引擎求值之前。批次过小或频繁换组时，这些开销会影响实际收益。
+- **状态机回调会限制并行。** 使用 `OnStateMachineEnter` 或 `OnStateMachineExit` 时，对应的状态机求值受主线程约束。[Unity Profiler 动画标记说明](https://docs.unity.com/en-us/engine/6000.6/manual/analysis/profiler/markers#animation-markers)
+- **骨骼写回受 Transform 层级约束。** 即使角色的姿势可以并行计算，同一个 `Transform.root` 下，同一时刻也只能有一个线程写入骨骼变换。实际收益要结合 Profiler Timeline 中的动画求值、写回和主线程耗时一起看。[Unity 6.3 Animator 文档](https://docs.unity.com/en-us/engine/6000.3/script-reference/unityengine/animator#other-performance-considerations)
