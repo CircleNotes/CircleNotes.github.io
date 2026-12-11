@@ -179,6 +179,333 @@ using (EvaluateMarker.Auto())
 
 角色退批时，把当前状态和播放进度交还给原控制器，再恢复原图的输出绑定。这样，角色开始播放特殊片段或切换控制器配置时，就能移交给相应的更新路径。
 
+### 3.4 AnimatorJobParallel 完整源码
+
+源码中的 `IAnimatorGraphUpdate`、`Avatar` 和 `AnimGraph` 由项目提供。
+
+<details>
+<summary>展开 AnimatorJobParallel 源码</summary>
+
+```csharp
+using System.Collections.Generic;
+using Unity.Profiling;
+using UnityEngine;
+using UnityEngine.Animations;
+using UnityEngine.Playables;
+
+namespace FitnessAvatar
+{
+    /// <summary>
+    /// 按 BatchId 集中绑定动画输出，每个批次由 Unity 统一求值
+    /// </summary>
+    internal sealed class AnimatorJobParallel : IAnimatorGraphUpdate
+    {
+        #region [私有字段]
+
+        // 达到此 ID 的角色由 Avatar 自行更新
+        internal const int AutomaticUpdateBatchId = 10000;
+
+        // 每张共享图对本批 Animator 执行一次求值
+        private static readonly ProfilerMarker EvaluateMarker = new("AnimatorJobParallel.Evaluate");
+
+        // 每个 BatchId 对应一张共享手动图
+        private readonly Dictionary<int, PlayableGraph> _batches = new();
+
+        // 记录已移交给共享图的角色分支
+        private readonly Dictionary<Avatar, Branch> _branches = new();
+
+        // 枚举结束后移除本帧离场的角色
+        private readonly List<Avatar> _removed = new();
+
+        // 枚举结束后释放没有输出的批次
+        private readonly List<int> _emptyBatches = new();
+
+        #endregion
+
+        #region [更新与释放]
+
+        /// <summary>
+        /// 更新角色归属，并对每个非空批次求值一次
+        /// </summary>
+        /// <param name="avatars">本帧需要更新的角色</param>
+        /// <param name="deltaTime">本批次共同推进的游戏时间</param>
+        public void Tick(List<Avatar> avatars, float deltaTime)
+        {
+            if (avatars != null)
+            {
+                // 只有活动角色可以移交动画输出
+                foreach (var avatar in avatars)
+                {
+                    if (avatar != null && avatar.gameObject.activeInHierarchy)
+                        UpdateBranch(avatar);
+                }
+            }
+
+            // 归还本帧已经离开渲染名单的角色
+            foreach (var pair in _branches)
+            {
+                if (!pair.Value.InUse) _removed.Add(pair.Key);
+                pair.Value.InUse = false;
+            }
+            foreach (var avatar in _removed)
+            {
+                _branches[avatar].Release(avatar);
+                _branches.Remove(avatar);
+            }
+            _removed.Clear();
+
+            using (EvaluateMarker.Auto())
+            {
+                foreach (var pair in _batches)
+                {
+                    if (pair.Value.GetOutputCount() == 0) _emptyBatches.Add(pair.Key);
+                    else pair.Value.Evaluate(deltaTime);
+                }
+            }
+
+            // 空批次可以在后续遇到同 ID 时重新创建
+            foreach (int batchId in _emptyBatches)
+            {
+                _batches[batchId].Destroy();
+                _batches.Remove(batchId);
+            }
+            _emptyBatches.Clear();
+        }
+
+        /// <summary>
+        /// 归还所有角色的输出并释放各批次
+        /// </summary>
+        public void Release()
+        {
+            foreach (var pair in _branches) pair.Value.Release(pair.Key);
+            _branches.Clear();
+            _removed.Clear();
+
+            foreach (var graph in _batches.Values) graph.Destroy();
+            _batches.Clear();
+            _emptyBatches.Clear();
+        }
+
+        #endregion
+
+        #region [批次管理]
+
+        /// <summary>
+        /// 按当前 ID 接管、迁移或归还一个角色的输出
+        /// </summary>
+        /// <param name="avatar">当前在场的角色</param>
+        private void UpdateBranch(Avatar avatar)
+        {
+            // 重置可能在同一个 Avatar 上生成一张新的原图
+            var source = avatar.AnimationGraph;
+            // 原图尚未建立时走 Avatar 自动更新
+            int batchId = source?.BatchId ?? AutomaticUpdateBatchId;
+            if (_branches.TryGetValue(avatar, out var branch) &&
+                (branch.Source != source || branch.BatchId != batchId || !branch.OriginalOutput.IsOutputValid() ||
+                 !branch.OriginalController.IsValid()))
+            {
+                branch.Release(avatar);
+                _branches.Remove(avatar);
+                branch = null;
+            }
+
+            if (Mathf.Abs(batchId) > AutomaticUpdateBatchId) return;
+            if (branch == null)
+            {
+                if (!avatar.enabled) return;
+                branch = Attach(avatar, source, batchId);
+                if (branch == null) return;
+                _branches.Add(avatar, branch);
+            }
+
+            branch.SyncParameters();
+            branch.InUse = true;
+        }
+
+        /// <summary>
+        /// 为角色在对应共享图中创建独立的控制器和输出
+        /// </summary>
+        /// <param name="avatar">具备原图的角色</param>
+        /// <param name="source">角色当前使用的原图</param>
+        /// <param name="batchId">该角色当前的合批 ID</param>
+        /// <returns>已接管的分支，无法接管时返回空</returns>
+        private Branch Attach(Avatar avatar, AnimGraph source, int batchId)
+        {
+            // 原图的首个动画输出绑定角色的 Animator
+            var originalGraph = source.Graph;
+            if (!originalGraph.IsValid() || originalGraph.GetOutputCount() == 0) return null;
+            // 记录接管前的输出以便离组时恢复
+            var originalOutput = (AnimationPlayableOutput)originalGraph.GetOutput(0);
+            // 独立播放时接收原图姿势的 Animator
+            var animator = originalOutput.GetTarget();
+            if (animator == null) return null;
+
+            // 原混合器端口 0 是角色自己的控制器实例
+            var originalController = (AnimatorControllerPlayable)originalOutput.GetSourcePlayable().GetInput(0);
+            if (!originalController.IsValid()) return null;
+            // 沿用角色原图使用的控制器资源
+            var controllerAsset = source.MainController;
+            if (controllerAsset == null) return null;
+
+            // 同 ID 的分支复用同一张手动图
+            if (!_batches.TryGetValue(batchId, out var graph))
+            {
+                graph = PlayableGraph.Create($"{nameof(AnimatorJobParallel)} + {batchId}");
+                graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+                graph.Play();
+                _batches.Add(batchId, graph);
+            }
+
+            // 只有成功切换输出后才暂停 Avatar 自己的 Update
+            var branch = new Branch(source, batchId, graph, originalOutput, originalController, animator);
+            try
+            {
+                branch.Bind(avatar.name, controllerAsset);
+                avatar.enabled = false;
+                return branch;
+            }
+            finally
+            {
+                if (avatar.enabled) branch.Release(avatar);
+            }
+        }
+
+        #endregion
+
+        #region [角色分支]
+
+        /// <summary>
+        /// 记录单个角色从原图移交到共享图所用的节点
+        /// </summary>
+        private sealed class Branch
+        {
+            // 接管时的原图，用于检测 Avatar.Reset 换图
+            internal readonly AnimGraph Source;
+
+            // 当前所属的共享图编号
+            internal readonly int BatchId;
+
+            // 用于退出合批时恢复绑定的原图输出
+            internal AnimationPlayableOutput OriginalOutput;
+
+            // 提供角色当前参数和初始播放状态的原控制器
+            internal AnimatorControllerPlayable OriginalController;
+
+            // 标记角色本帧仍需合批
+            internal bool InUse;
+
+            // 持有该角色分支的共享图
+            private PlayableGraph _graph;
+
+            // 接收此分支姿势的 Animator
+            private readonly Animator _animator;
+
+            // 共享图上的独立控制器
+            private AnimatorControllerPlayable _controller;
+
+            // 将批内姿势输出到角色的节点
+            private AnimationPlayableOutput _output;
+
+            // 当前控制器支持的浮点参数哈希
+            private readonly List<int> _floatParameters = new();
+
+            /// <summary>
+            /// 保存输出交接所需的原图节点
+            /// </summary>
+            /// <param name="source">当前角色的原图</param>
+            /// <param name="batchId">角色所属批次的 ID</param>
+            /// <param name="graph">所属批次的共享图</param>
+            /// <param name="originalOutput">接管前的动画输出</param>
+            /// <param name="originalController">接管前的控制器节点</param>
+            /// <param name="animator">接收姿势的 Animator</param>
+            internal Branch(AnimGraph source, int batchId, PlayableGraph graph, AnimationPlayableOutput originalOutput,
+                AnimatorControllerPlayable originalController, Animator animator)
+            {
+                Source = source;
+                BatchId = batchId;
+                _graph = graph;
+                OriginalOutput = originalOutput;
+                OriginalController = originalController;
+                _animator = animator;
+            }
+
+            /// <summary>
+            /// 建立批内节点并将姿势输出绑定到原角色
+            /// </summary>
+            /// <param name="name">共享图中的输出名称</param>
+            /// <param name="asset">角色当前使用的控制器资源</param>
+            internal void Bind(string name, RuntimeAnimatorController asset)
+            {
+                _controller = AnimatorControllerPlayable.Create(_graph, asset);
+                _output = AnimationPlayableOutput.Create(_graph, name, null);
+                _output.SetSourcePlayable(_controller);
+
+                // 从同一份控制器资源接续各层播放，并记录待同步的参数
+                CopyState(OriginalController, _controller);
+                for (int index = 0; index < OriginalController.GetParameterCount(); index++)
+                {
+                    // 筛出求值前需要同步的浮点参数
+                    var parameter = OriginalController.GetParameter(index);
+                    if (parameter.type == AnimatorControllerParameterType.Float)
+                        _floatParameters.Add(parameter.nameHash);
+                }
+
+                OriginalOutput.SetTarget(null);
+                _output.SetTarget(_animator);
+            }
+
+            /// <summary>
+            /// 将此角色最新的浮点参数同步到批内控制器
+            /// </summary>
+            internal void SyncParameters()
+            {
+                foreach (int key in _floatParameters) _controller.SetFloat(key, OriginalController.GetFloat(key));
+            }
+
+            /// <summary>
+            /// 将输出和当前层进度归还原图，恢复 Avatar 自己的 Update
+            /// </summary>
+            /// <param name="avatar">需要恢复自动更新的角色</param>
+            internal void Release(Avatar avatar)
+            {
+                if (_output.IsOutputValid())
+                {
+                    if (OriginalController.IsValid() && _output.GetTarget() == _animator && _animator != null)
+                        CopyState(_controller, OriginalController);
+                    _output.SetTarget(null);
+                    _graph.DestroyOutput(_output);
+                }
+
+                if (OriginalOutput.IsOutputValid() && _animator != null && OriginalOutput.GetTarget() == null)
+                    OriginalOutput.SetTarget(_animator);
+                if (_controller.IsValid()) _graph.DestroyPlayable(_controller);
+                if (avatar != null) avatar.enabled = true;
+            }
+
+            /// <summary>
+            /// 复制控制器各层当前状态、归一化播放时间和权重
+            /// </summary>
+            /// <param name="from">提供播放状态的控制器</param>
+            /// <param name="to">接收播放状态的控制器</param>
+            private static void CopyState(AnimatorControllerPlayable from, AnimatorControllerPlayable to)
+            {
+                for (int layer = 0; layer < from.GetLayerCount(); layer++)
+                {
+                    // 各层分别接续当前状态的归一化进度
+                    var state = from.GetCurrentAnimatorStateInfo(layer);
+                    if (state.fullPathHash != 0) to.Play(state.fullPathHash, layer, state.normalizedTime);
+                    if (layer > 0) to.SetLayerWeight(layer, from.GetLayerWeight(layer));
+                }
+            }
+        }
+
+        #endregion
+    }
+}
+```
+
+</details>
+
 ## 4. 203 个角色的性能对比
 
 ### 4.1 串行模式的主线程基线
