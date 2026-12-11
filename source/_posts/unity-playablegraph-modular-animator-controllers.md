@@ -1,5 +1,5 @@
 ---
-title: 用 PlayableGraph 拆解大型动画状态机：方案对比、按需加载与距离分级更新
+title: "[01]用 PlayableGraph 拆解大型动画状态机：方案对比、按需加载与距离分级更新"
 date: 2026-10-17 23:30:00
 updated: 2026-10-19 18:00:00
 categories:
