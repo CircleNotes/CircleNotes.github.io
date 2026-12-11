@@ -70,3 +70,111 @@ Unity 在 `Animator` 文档的性能说明中明确给出了这种做法。
 - **主线程仍要准备数据。** 分组、输出绑定和参数写入发生在引擎求值之前。批次过小或频繁换组时，这些开销会影响实际收益。
 - **状态机回调会限制并行。** 使用 `OnStateMachineEnter` 或 `OnStateMachineExit` 时，对应的状态机求值受主线程约束。[Unity Profiler 动画标记说明](https://docs.unity.com/en-us/engine/6000.6/manual/analysis/profiler/markers#animation-markers)
 - **骨骼写回受 Transform 层级约束。** 即使角色的姿势可以并行计算，同一个 `Transform.root` 下，同一时刻也只能有一个线程写入骨骼变换。实际收益要结合 Profiler Timeline 中的动画求值、写回和主线程耗时一起看。[Unity 6.3 Animator 文档](https://docs.unity.com/en-us/engine/6000.3/script-reference/unityengine/animator#other-performance-considerations)
+
+## 3. 项目里的合批算法
+
+合批每帧做三件事。先根据角色当前的控制器配置和特殊片段确定批次，再把同批角色的分支接到同一张共享图，最后同步各自的参数并对每个非空批次求值一次。下面是 `AnimGraph.Batch.cs` 中这三步的关键代码。
+
+### 3.1 给控制器配置编号，生成 BatchId
+
+`PartId` 标识一套动作控制器配置。例如，普通跑步用 `1000`，背包跑步用 `2000`。同一个 `PartId` 可以对应男女两套控制器资源，所以项目把使用的版本一起编码到 `BatchId`，用正负号区分。
+
+| 控制器配置 | PartId | 男版 BatchId | 女版 BatchId |
+| --- | ---: | ---: | ---: |
+| 普通跑步 | 1000 | 1000 | -1000 |
+| 背包跑步 | 2000 | 2000 | -2000 |
+
+特殊片段的混合由原图的外层 Mixer 处理。只要 `SpecialClip` 仍在图中，包括淡出期间，就返回 `int.MaxValue`，让该角色走独立更新。片段移除后，角色恢复使用普通动画的批次编号。
+
+```csharp
+public int BatchId
+{
+    get
+    {
+        if (_specialClip != null)
+        {
+            return int.MaxValue;
+        }
+
+        return _animatorOverrider.IsMale
+            ? _animatorOverrider.PartId
+            : -_animatorOverrider.PartId;
+    }
+}
+```
+
+当前实现把 `Mathf.Abs(batchId) > 10000` 的角色排除在合批路径外。第二部分的截图沿用了拍摄时的编号规则，显示的是 `-9000`。表格使用当前的计算方式。
+
+### 3.2 相同 BatchId 复用一张共享图
+
+调度器用字典保存 `BatchId` 到 `PlayableGraph` 的映射。同编号的第一个角色创建一张手动更新的图，之后入批的角色直接取得这张图，并在上面创建自己的分支。
+
+```csharp
+if (!_batches.TryGetValue(batchId, out var graph))
+{
+    graph = PlayableGraph.Create($"{nameof(AnimatorJobParallel)} + {batchId}");
+    graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+    graph.Play();
+    _batches.Add(batchId, graph);
+}
+```
+
+入批时，每个角色在共享图中创建一个独立的控制器实例和动画输出，接续原控制器的状态和播放进度。完成准备后，解除原输出的绑定，把角色的 `Animator` 绑定到批内输出。
+
+```csharp
+internal void Bind(string name, RuntimeAnimatorController asset)
+{
+    _controller = AnimatorControllerPlayable.Create(_graph, asset);
+    _output = AnimationPlayableOutput.Create(_graph, name, null);
+    _output.SetSourcePlayable(_controller);
+
+    CopyState(OriginalController, _controller);
+
+    for (int index = 0; index < OriginalController.GetParameterCount(); index++)
+    {
+        var parameter = OriginalController.GetParameter(index);
+        if (parameter.type == AnimatorControllerParameterType.Float)
+        {
+            _floatParameters.Add(parameter.nameHash);
+        }
+    }
+
+    OriginalOutput.SetTarget(null);
+    _output.SetTarget(_animator);
+}
+```
+
+### 3.3 同步参数，再按批次求值
+
+每帧先更新角色的批次归属，再读取各自原控制器上的最新浮点参数，写到对应的批内控制器。两个同批角色即使速度不同，也会拿到各自的参数值。
+
+```csharp
+internal void SyncParameters()
+{
+    foreach (int key in _floatParameters)
+    {
+        _controller.SetFloat(key, OriginalController.GetFloat(key));
+    }
+}
+```
+
+所有入批角色准备完成后，主线程遍历批次，每张非空图调用一次 `Evaluate`。Unity 可以在这次求值中并行处理批内的 Animator。姿势通过各自的 `AnimationPlayableOutput` 直接送到对应角色。
+
+```csharp
+using (EvaluateMarker.Auto())
+{
+    foreach (var pair in _batches)
+    {
+        if (pair.Value.GetOutputCount() == 0)
+        {
+            _emptyBatches.Add(pair.Key);
+        }
+        else
+        {
+            pair.Value.Evaluate(deltaTime);
+        }
+    }
+}
+```
+
+角色退批时，把当前状态和播放进度交还给原控制器，再恢复原图的输出绑定。这样，角色开始播放特殊片段或切换控制器配置时，就能移交给相应的更新路径。
