@@ -183,10 +183,32 @@ using (EvaluateMarker.Auto())
 
 ### 4.1 串行模式的主线程基线
 
-在 203 个角色的场景中，串行模式逐个推进角色的动画图。Profiler Timeline 上，红框内一连串动画更新标记沿 `Main Thread` 排开。选中其中一个 `Animators.Update` 样本，提示框显示该标记在这一帧的主线程上共出现 **408 次**，累计约 **3.3 ms**。
+在 203 个角色的场景中，串行模式逐个推进角色的动画图。Profiler Timeline 上，红框圈出主线程逐个求值的时间段。按横轴估读，它从约 **11.75 ms** 开始，到约 **16.18 ms** 结束，跨度约 **4.4 ms**。其中 `Animators.Update` 标记在这一帧的主线程上共出现 **408 次**，累计约 **3.3 ms**。
 
 ![203 个角色在串行模式下的 Unity Profiler Timeline，主线程上的 Animators.Update 标记密集排列](/img/unity-playablegraph-batched-evaluation/profiler-203-serial.png)
 
-*图 4　203 个角色逐图求值时的 Profiler Timeline。提示框统计的是当前帧中主线程上同名标记的出现次数和累计耗时。*
+*图 4　红框标出 203 个角色在主线程逐图求值的时间范围。横轴跨度约 4.4 ms，提示框里的约 3.3 ms 是同名标记的累计耗时。*
 
-顶部显示这帧的 **CPU 时间为 25.55 ms**。其中约 3.3 ms 对应主线程上的 `Animators.Update` 标记。对照合批模式时，可以用同一场景和角色数量，分别比较动画标记的累计耗时、工作线程上的求值分布，以及整帧 CPU 时间。
+截图顶部显示，这一帧的 CPU 时间为 **25.55 ms**。
+
+### 4.2 合批模式的工作线程求值
+
+同样是 203 个角色，合批模式下，`PlayerAnimatorComponent.Update` 占 **2.19 ms**，其中 `AnimatorJobParallel.Evaluate` 占 **1.94 ms**。前者覆盖这一帧的集中动画更新，包含批次维护、参数同步和求值。后者对应其中的共享图求值循环。
+
+![203 个角色在合批模式下的 Unity Profiler Timeline，多个 Worker 同时执行 Animator.ProcessGraph 和 Animator.ProcessAnimations](/img/unity-playablegraph-batched-evaluation/profiler-203-batched.png)
+
+*图 5　合批模式的 Profiler Timeline。主线程发起求值，多个 Worker 上的动画 Job 在时间轴上重叠。*
+
+图中可以看到 `Animator.ProcessGraph` 和 `Animator.ProcessAnimations` 分别在多个 Worker 上同时执行。选中 `Animator.ProcessGraph` 时，提示框显示它在这一帧共记录 **216 个样本，分布在 13 个线程上，累计 0.690 ms**。这是该标记跨线程相加的时间。主线程上仍可看到 `WaitForJobGroupID`，用于等待相关动画 Job 完成。[Unity Profiler 动画标记说明](https://docs.unity.com/en-us/engine/6000.6/manual/analysis/profiler/markers#animation-markers)
+
+### 4.3 两种模式的耗时对照
+
+| 指标 | 串行模式 | 合批模式 | 合批帧相对变化 |
+| --- | ---: | ---: | ---: |
+| 动画更新区间 | 约 4.4 ms（红框跨度） | 2.19 ms（组件更新标记） | 约减少 2.2 ms |
+| `Update.ScriptRunBehaviourUpdate` | 16.20 ms | 14.61 ms | 减少 1.59 ms |
+| 整帧 CPU 时间 | 25.55 ms | 25.60 ms | 增加 0.05 ms |
+
+动画更新这一行是两帧的读图对照。串行侧沿横轴量红框的起止时间，合批侧取组件标记的时长。脚本更新阶段包含其他脚本工作，整帧 CPU 时间覆盖的范围更广。
+
+这两帧里，动画更新区间从约 **4.4 ms** 缩短到 **2.19 ms**，接近减半，Timeline 也显示合批后的动画 Job 在多个线程上重叠执行。整帧 CPU 时间接近。要衡量持续的收益，可以连续采样，并用同一个动画更新标记比较两种模式。
