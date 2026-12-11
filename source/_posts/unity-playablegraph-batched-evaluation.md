@@ -178,3 +178,15 @@ using (EvaluateMarker.Auto())
 ```
 
 角色退批时，把当前状态和播放进度交还给原控制器，再恢复原图的输出绑定。这样，角色开始播放特殊片段或切换控制器配置时，就能移交给相应的更新路径。
+
+## 4. 203 个角色的性能对比
+
+### 4.1 串行模式的主线程基线
+
+在 203 个角色的场景中，串行模式逐个推进角色的动画图。Profiler Timeline 上，红框内一连串动画更新标记沿 `Main Thread` 排开。选中其中一个 `Animators.Update` 样本，提示框显示该标记在这一帧的主线程上共出现 **408 次**，累计约 **3.3 ms**。
+
+![203 个角色在串行模式下的 Unity Profiler Timeline，主线程上的 Animators.Update 标记密集排列](/img/unity-playablegraph-batched-evaluation/profiler-203-serial.png)
+
+*图 4　203 个角色逐图求值时的 Profiler Timeline。提示框统计的是当前帧中主线程上同名标记的出现次数和累计耗时。*
+
+顶部显示这帧的 **CPU 时间为 25.55 ms**。其中约 3.3 ms 对应主线程上的 `Animators.Update` 标记。对照合批模式时，可以用同一场景和角色数量，分别比较动画标记的累计耗时、工作线程上的求值分布，以及整帧 CPU 时间。
